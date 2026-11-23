@@ -45,6 +45,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { CONNECT_TIMEOUT_MS, P2PSession, type P2PFrame } from "./p2p-session.js";
 import { LEVEL2_SETTLE_MS } from "./level2-settle.js";
 import { buildDirectBinaryBody } from "./write-commands.js";
+import { buildDoorlockPassThrough } from "./doorlock-pass-through.js";
 import { CommandType } from "./commands.js";
 import {
   buildFf09Frame,
@@ -58,7 +59,7 @@ import {
   ff09TransferPayload,
   CMD_TRANSFER_PAYLOAD,
 } from "../ff09.js";
-import { stationCloudAddresses } from "./codec.js";
+import { P2PDataType, stationCloudAddresses } from "./codec.js";
 import { P2P_ENVELOPE } from "./envelope.js";
 import { freshestLanIp } from "./lan-ip.js";
 import { captureSnapshotFromShared, recordClip } from "./media.js";
@@ -394,7 +395,7 @@ export class P2PCommandRouter {
    * transport-neutral command. Keyed on the endpoint, NOT `classifyDevice`'s `realtime` tag: that tag is
    * `"p2p"` for the ENTIRE `eufy_security` category, so it can't tell a P2P lock (T8531, own `p2p_did`)
    * from an MQTT-only lock/garage (T85D0, empty `p2p_did`) — routing the latter to P2P throws
-   * `no P2P session`.
+   * `no P2P session`. A standalone video lock is claimed here but takes its `ff09` frames over secure MQTT.
    */
   static claimsDevice(dev: EufyDevice): boolean {
     return typeof dev.p2pDid === "string" && dev.p2pDid.length > 0;
@@ -610,6 +611,11 @@ export class P2PCommandRouter {
    * SUCCESSFUL lookup is cached — caching `undefined` after a transient failure would permanently
    * disable level-2 for the session's life.
    *
+   * The official app answers an eight-zero-byte CONTROL `CMD_GET_DEVICE_PING` with a clear
+   * int-plus-string body containing two zero integers and the account id, without opening live media.
+   * The reply is wired before connection on every session, where the station identity is available.
+   * Tested on standalone T8420. Not tested on any other device. Unknown what devices send this CONTROL.
+   *
    * The `close` handler drops the session from the {@link SessionManager} and disposes any shared live
    * source riding this station (consumers get `stop`; a later attach rebuilds via the factory).
    *
@@ -640,6 +646,19 @@ export class P2PCommandRouter {
       logger: this.deps.logger ?? noopLogger,
     });
     session.on("error", (e: Error) => this.reportError(e));
+    session.on("data", (frame: P2PFrame) => {
+      if (
+        frame.commandId === CommandType.CMD_GET_DEVICE_PING &&
+        frame.dataType === P2PDataType.CONTROL &&
+        frame.channel === 0 &&
+        frame.raw.length === 8 &&
+        frame.raw.every((byte) => byte === 0) &&
+        adminUserId
+      ) {
+        session.sendIntStringCommand(CommandType.CMD_GET_DEVICE_PING, 0, 0, adminUserId, frame.channel, 0);
+      }
+      if (announces) this.deps.onFrame(stationSn, frame);
+    });
     if (!announces) {
       session.on("close", () => {
         if (this.manager.get(key) === session) this.tearDownMediaSession(key);
@@ -660,7 +679,6 @@ export class P2PCommandRouter {
     session.on("peerAnswer", (atMs: number) => {
       if (this.manager.get(stationSn) === session) this.deps.onPeerAnswer?.(stationSn, atMs);
     });
-    session.on("data", (f: P2PFrame) => this.deps.onFrame(stationSn, f));
     return session;
   }
 
@@ -761,7 +779,7 @@ export class P2PCommandRouter {
     switch (cmd.kind) {
       // ── Intents — the transport picks the encryption level (see resolveScalarParam / setJson). ──
       case "set-param":
-        return (await this.resolveScalarParam(sn, cmd.param, cmd.value, cmd.form)) === true;
+        return (await this.resolveScalarParam(sn, cmd.param, cmd.value, cmd.form, !cmd.unanswered)) === true;
       case "set-json":
         return (
           (await this.routeControl(sn, P2P_ENVELOPE.CONTROL_PAYLOAD, { commandType: cmd.param, data: cmd.data })) ===
@@ -800,6 +818,9 @@ export class P2PCommandRouter {
       case "keyed-payload-actuate":
         await this.sendKeyedPayloadActuate(sn, cmd);
         return true;
+      case "doorlock-pass-through-actuate":
+        await this.sendDoorlockPassThrough(sn, cmd);
+        return false;
       case "ff09-autolock":
         await this.sendFf09Autolock(sn, cmd);
         return false;
@@ -2312,6 +2333,51 @@ export class P2PCommandRouter {
       0,
       resolved,
     );
+  }
+
+  /**
+   * **`doorlock-pass-through-actuate` intent** — `CMD_DOORLOCK_DATA_PASS_THROUGH` at level-2 inside the
+   * `CMD_SET_PAYLOAD` envelope, `mValue3=0`, on the lock's channel of the station it is paired to, its
+   * `payload` the sealed blob from {@link buildDoorlockPassThrough} keyed to that station and its owner's
+   * member record. Sent once: the blob carries its own sequence number, the clock in seconds + 1 as the app
+   * sends it. The key is the station owner's, so it reads the station's member record rather than the lock's
+   * `accountId` from `resolveSession`. Its `short_user_id` is hex, as on the `ff09` path, and anything
+   * but four hex digits throws rather than writing the wrong user.
+   */
+  private async sendDoorlockPassThrough(sn: string, cmd: Ff09Identity): Promise<void> {
+    const { session, parentSn, channel } = await this.resolveSession(sn, {
+      waitLevel2: true,
+      level2Sender: "set-payload",
+    });
+    const member = ((this.recordFor(parentSn)?.raw as Record<string, unknown> | undefined)?.member ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const adminUserId = typeof member.admin_user_id === "string" ? member.admin_user_id : cmd.adminUserId;
+    const shortUserIdHex = String(member.short_user_id ?? cmd.shortUserId);
+    if (!/^[0-9a-fA-F]{4}$/.test(shortUserIdHex)) {
+      throw new Error(
+        `door-lock pass-through: ${parentSn} has no 4-digit hex short_user_id for ${sn}, got ${JSON.stringify(shortUserIdHex)}`,
+      );
+    }
+    const shortUserId = Number.parseInt(shortUserIdHex, 16);
+    const nickname = typeof member.nick_name === "string" ? member.nick_name : cmd.username;
+    const blob = buildDoorlockPassThrough({
+      engage: cmd.engage,
+      adminUserId,
+      shortUserId,
+      nickname,
+      stationSn: parentSn,
+      seqNum: Math.trunc(Date.now() / 1000) + 1,
+    });
+    (this.deps.logger ?? noopLogger).debug(
+      `[p2p] ${parentSn} door-lock pass-through ${cmd.engage ? "lock" : "unlock"} ${sn} ch=${channel}`,
+    );
+    if (
+      !session.sendControlLevel2(CommandType.CMD_DOORLOCK_DATA_PASS_THROUGH, channel, adminUserId, { payload: blob }, 0)
+    ) {
+      throw new StationKeyUnavailableError(parentSn);
+    }
   }
 
   /**
