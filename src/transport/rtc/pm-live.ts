@@ -32,6 +32,8 @@ const VIDEO_PT: Record<number, "h264" | "h265"> = { 97: "h265", 99: "h264" };
 /** The station's audio payload type (the offer's `opus/48000/2`); talkback leaves under the app's AAC encoder's 103. */
 const AUDIO_PT = 111;
 const TALK_PT = 103;
+/** The RTP clock of H.264 and H.265 video (RFC 6184, RFC 7798), which a video unit's `sourceTimestamp` counts in. */
+const RTP_VIDEO_CLOCK_RATE = 90_000;
 /** How many audio payloads {@link RtcPmLiveStream} describes at debug per stream. */
 const AUDIO_LOG_PACKETS = 20;
 /** How far in ms a live-stream trailer timestamp may lie ahead of the clock: 100 years of 365.25 days. */
@@ -427,6 +429,14 @@ export class RtcPmLiveStream extends EventEmitter implements LiveStreamHandle {
     if (keyframe && !this.firstKey) traceLiveStart(this.logger, { phase: "first-keyframe" });
     this.firstUnit = true;
     this.firstKey ||= keyframe;
-    this.emit("video", { codec, data, keyframe, width: 0, height: 0, sourceTimestamp: timestamp });
+    this.emit("video", {
+      codec,
+      data,
+      keyframe,
+      width: 0,
+      height: 0,
+      sourceTimestamp: timestamp,
+      sourceClockRate: RTP_VIDEO_CLOCK_RATE,
+    });
   }
 }

@@ -627,7 +627,7 @@ export interface LiveVideoFrame {
   sourceTimestamp?: number;
   /**
    * Ticks per second of {@link sourceTimestamp}, present where the producer knows its clock: 90000 for the
-   * RTP timestamp of a WebRTC call. Absent on P2P frames, whose header states no unit.
+   * RTP timestamp of an RTC call. Absent on P2P frames, whose header states no unit.
    */
   sourceClockRate?: number;
   /** True on an IDR — a unit a consumer may begin decoding at, never a continuation of an earlier one. */
