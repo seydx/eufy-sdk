@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildStringPairCommandPayload, decryptP2PData } from "../codec.js";
+import { stringPairCommandBody } from "../codec.js";
 import {
   MAX_TRANSFER_BYTES,
   RECORDING_DATA_TYPE,
@@ -41,6 +41,13 @@ describe("recording download", () => {
   it("builds the HomeBase 2 path from the channel and a recording name", () => {
     expect(homeBase2RecordingPath(2, "20260101120000")).toBe("/media/mmcblk0p1/Camera02/20260101120000.dat");
     expect(homeBase2RecordingPath(0, "h265_20260101120000")).toBe("/media/mmcblk0p1/Camera00/h265_20260101120000.dat");
+    // A video doorbell's push names its recording with the codec prefixed (T8214/T8213 on a T8010).
+    expect(homeBase2RecordingPath(2, "h264_20261026220441")).toBe("/media/mmcblk0p1/Camera02/h264_20261026220441.dat");
+    expect(
+      homeBase2RecordingPath(2, "h264_20261026220441", "/media/mmcblk0p1/Camera02/h264_20261026220441.dat"),
+    ).toBeUndefined();
+    expect(homeBase2RecordingPath(0, "h266_20260101120000")).toBeUndefined();
+    expect(homeBase2RecordingPath(0, "h264_../20260101120000")).toBeUndefined();
     expect(homeBase2RecordingPath(0, "../../etc/passwd")).toBeUndefined();
     expect(homeBase2RecordingPath(0, "2026010112000")).toBeUndefined();
     expect(homeBase2RecordingPath(100, "20260101120000")).toBeUndefined();
@@ -69,18 +76,43 @@ describe("recording download", () => {
     expect(homeBase3RecordingPath(100, "20260101120000")).toBeUndefined();
   });
 
-  it("frames the request as five zero bytes and two 128-byte strings, level-1 encrypted", () => {
-    const key = Buffer.alloc(16, 3);
-    const body = buildStringPairCommandPayload("/media/x.dat", "0".repeat(40), 1, key);
-    const data = body.subarray(10);
+  it("takes the HomeBase 3 path a row names on internal storage or a drive", () => {
+    for (const volume of ["emmcdata", "hdd_data0", "hdd_data1"]) {
+      const storagePath = `/zx/${volume}/Camera02/202601/20260101120000/20260101120000.zxvideo`;
+      expect(homeBase3RecordingPath(2, "20260101120000", storagePath)).toBe(storagePath);
+    }
+  });
 
-    expect(body.readUInt16LE(0)).toBe(data.length);
-    expect([...body.subarray(6, 8)]).toEqual([1, 1]);
-    const plain = decryptP2PData(data, key);
+  it("refuses a HomeBase 3 row path that names another camera, recording, month or shape", () => {
+    for (const storagePath of [
+      "/zx/hdd_data0/Camera03/202601/20260101120000/20260101120000.zxvideo",
+      "/zx/hdd_data0/Camera02/202601/20260101120001/20260101120001.zxvideo",
+      "/zx/hdd_data0/Camera02/202601/20260101120000/20260101120001.zxvideo",
+      "/zx/hdd_data0/Camera02/202602/20260101120000/20260101120000.zxvideo",
+      "/zx/hdd_data0/Camera02/202601/../../../etc/20260101120000.zxvideo",
+      "/zx/hdd_data0/../emmcdata/Camera02/202601/20260101120000/20260101120000.zxvideo",
+      "/zx/sdcard/Camera02/202601/20260101120000/20260101120000.zxvideo",
+      "/zx/hdd_data123/Camera02/202601/20260101120000/20260101120000.zxvideo",
+      "/zx/hdd_data0/Camera02/202601/20260101120000/20260101120000.zxvideo\n",
+      "zx/hdd_data0/Camera02/202601/20260101120000/20260101120000.zxvideo",
+      "/zx/hdd_data0/Camera02/202601/20260101120000/20260101120000.dat",
+      "",
+    ]) {
+      expect(homeBase3RecordingPath(2, "20260101120000", storagePath)).toBeUndefined();
+    }
+  });
+
+  it("refuses any row path on a HomeBase 2", () => {
+    expect(homeBase2RecordingPath(2, "20260101120000", "/media/mmcblk0p1/Camera02/20260101120000.dat")).toBeUndefined();
+  });
+
+  it("frames the request as five zero bytes and two 128-byte strings", () => {
+    const plain = stringPairCommandBody("/media/x.dat", "0".repeat(40));
+
     expect(plain.subarray(0, 5)).toEqual(Buffer.alloc(5));
     expect(plain.subarray(5, 17).toString()).toBe("/media/x.dat");
     expect(plain.subarray(133, 173).toString()).toBe("0".repeat(40));
-    expect(data.length).toBe(272);
+    expect(plain.length).toBe(261);
   });
 
   it("decodes keyframes, plaintext frames and the audio sealed under the keyframe's media key", () => {

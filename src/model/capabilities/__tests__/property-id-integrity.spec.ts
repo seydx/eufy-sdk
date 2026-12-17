@@ -1,6 +1,6 @@
 import { CAPABILITY_MODULES, detectCapabilities } from "../index.js";
 import { MODEL_REGISTRY } from "../../registry.js";
-import { SECURITY_PARAMS, CLEAN_PARAMS, DISPLAY_PARAMS, MOWER_PARAMS } from "../../param-dictionary.js";
+import { CARE_PARAMS, SECURITY_PARAMS, CLEAN_PARAMS, DISPLAY_PARAMS, MOWER_PARAMS } from "../../param-dictionary.js";
 import { namespaceForCodec } from "../../param-namespace.js";
 import { LIFE_PARAMS } from "../../life-params.js";
 import type { CapabilityModule } from "../types.js";
@@ -10,7 +10,7 @@ import type { ValueMember } from "../members.js";
  * Cross-module property-id integrity — the general form of the guard the siren fix needed locally.
  *
  * A capability property is a claim that a wire id carries a given meaning. Two ways that claim rots:
- *  1. it points at an id NO param dictionary knows (a `provenance:"guessed"` number nobody has
+ *  1. it points at an id NO param dictionary knows (a number nobody has
  *     grounded), so nothing schema-driven ever validates it; or
  *  2. it points at an id ANOTHER capability in the same product line already owns for a different
  *     meaning — the one-owner rule — so a device reports one and both capabilities read it, and one of
@@ -29,6 +29,7 @@ const KNOWN_IDS = new Set<number>([
   ...Object.keys(LIFE_PARAMS).map(Number),
   ...Object.keys(DISPLAY_PARAMS).map(Number),
   ...Object.keys(MOWER_PARAMS).map(Number),
+  ...Object.keys(CARE_PARAMS).map(Number),
 ]);
 
 /**
@@ -87,7 +88,7 @@ describe("property id integrity (cross-module)", () => {
     for (const [cap, m] of Object.entries(CAPABILITY_MODULES)) {
       for (const p of (m as Mod).properties ?? []) {
         if (!KNOWN_IDS.has(p.paramType) && !KNOWN_UNLISTED.has(p.paramType)) {
-          offenders.push(`${cap}.${p.name} → ${p.paramType} (${p.provenance ?? "guessed"})`);
+          offenders.push(`${cap}.${p.name} → ${p.paramType}`);
         }
       }
     }

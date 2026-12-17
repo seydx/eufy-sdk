@@ -6,7 +6,7 @@ import { bind } from "./bind.js";
 import type { CommandContext } from "../types.js";
 import { DeviceType } from "../../device-types.js";
 import { parseThingsList } from "../thing-description.js";
-import type { Command } from "../../../core/contracts.js";
+import { commandReflection, type Command } from "../../../core/contracts.js";
 
 /**
  * Resolve an intent the way a device does. A control's write lives on the control, so the barrel — not
@@ -95,6 +95,35 @@ describe("light capability module", () => {
     expect(detectCapabilities(named, "camera")).not.toContain("light");
   });
 
+  describe("manual switch reports", () => {
+    const on = Buffer.from("0100000000000000", "hex");
+    const off = Buffer.alloc(8);
+    const floodlight = DeviceType.FLOODLIGHT;
+    const command = LIGHT_CMD.FLOODLIGHT_SWITCH;
+
+    it.each([
+      ["on", floodlight, command, on, { params: { 1400: "1" } }],
+      ["off", floodlight, command, off, { params: { 1400: "0" } }],
+      ["132-byte acknowledgement", floodlight, command, Buffer.alloc(132), null],
+      ["other light-capable device", DeviceType.FLOODLIGHT_CAMERA_8425, command, on, null],
+      ["other command", floodlight, LIGHT_CMD.SPOTLIGHT_BRIGHTNESS, on, null],
+      ["truncated payload", floodlight, command, on.subarray(0, 4), null],
+      ["invalid switch value", floodlight, command, Buffer.from("0200000000000000", "hex"), null],
+      ["nonzero trailing word", floodlight, command, Buffer.from("0100000001000000", "hex"), null],
+    ] as const)("%s", (_name, deviceType, commandId, data, expected) => {
+      expect(
+        LIGHT.decodeState!({
+          source: "p2p-frame",
+          stationSn: "T8420P0000000000",
+          channel: 0,
+          deviceType,
+          commandId,
+          data,
+        }),
+      ).toEqual(expected);
+    });
+  });
+
   describe("buildCommand — variant resolution", () => {
     it("on/off on a JSON-switch family (T8425) → set-json floodlight switch", () => {
       expect(intent("on", true, jsonCtx(3))).toEqual({
@@ -113,14 +142,13 @@ describe("light capability module", () => {
     it("on/off on an int-string family (T8442/default) → set-param pinned to int-string (1400)", () => {
       expect(intent("on", true, ctx(2))).toEqual({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.FLOODLIGHT_SWITCH,
         value: 1,
-        form: "int-string",
         channel: 2,
       });
       expect(intent("off", false, ctx())).toMatchObject({
         kind: "set-param",
-        form: "int-string",
         value: 0,
       });
     });
@@ -128,9 +156,9 @@ describe("light capability module", () => {
     it("on/off on a T8423 floodlight (deviceType 38) → set-param pinned to int-string (1400)", () => {
       expect(intent("on", true, { ...ctx(), deviceType: 38 })).toEqual({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.FLOODLIGHT_SWITCH,
         value: 1,
-        form: "int-string",
         channel: 0,
       });
     });
@@ -138,14 +166,13 @@ describe("light capability module", () => {
     it("on/off on an E330 Pro / T8600 (deviceType 24) → set-param pinned to int-string (1400)", () => {
       expect(intent("on", true, { ...ctx(2), deviceType: DeviceType.PROFESSIONAL_247 })).toEqual({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.FLOODLIGHT_SWITCH,
         value: 1,
-        form: "int-string",
         channel: 2,
       });
       expect(intent("off", false, { ...ctx(), deviceType: DeviceType.PROFESSIONAL_247 })).toMatchObject({
         kind: "set-param",
-        form: "int-string",
         value: 0,
       });
     });
@@ -171,12 +198,12 @@ describe("light capability module", () => {
         const e340 = { ...ctx(1), deviceType: undefined, model, homeBaseAttached: true };
         expect(intent("on", true, e340)).toEqual({
           kind: "set-param",
+          stationAccount: true,
           param: LIGHT_CMD.FLOODLIGHT_SWITCH,
           value: 1,
-          form: "int-string",
           channel: 1,
         });
-        expect(intent("off", false, e340)).toMatchObject({ form: "int-string", value: 0 });
+        expect(intent("off", false, e340)).toMatchObject({ value: 0 });
       },
     );
 
@@ -191,36 +218,35 @@ describe("light capability module", () => {
       );
     });
 
-    it("spotlightEnabled on a T8423 (deviceType 38) → session-chosen level for 1403; brightness stays direct-binary", () => {
+    it("spotlightEnabled on a T8423 (deviceType 38) → set-param 1403", () => {
       const t8423 = { ...ctx(), deviceType: 38 };
       expect(intent("spotlightEnabled", false, t8423)).toEqual({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.SPOTLIGHT_ENABLE,
         value: 0,
-        form: "auto",
         channel: 0,
       });
-      expect(intent("brightness", 50, t8423)).toMatchObject({ form: "direct-binary" });
     });
 
-    it("brightness/colorTemp/enabled → set-param pinned to direct-binary with the right param", () => {
+    it("brightness/colorTemp/enabled → set-param with the right param", () => {
       expect(intent("brightness", 50, ctx())).toEqual({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.SPOTLIGHT_BRIGHTNESS,
         value: 50,
-        form: "direct-binary",
         channel: 0,
       });
       expect(intent("colorTemp", 80, ctx())).toMatchObject({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.SPOTLIGHT_COLOR_TEMP,
-        form: "direct-binary",
         value: 80,
       });
       expect(intent("spotlightEnabled", true, ctx())).toMatchObject({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.SPOTLIGHT_ENABLE,
-        form: "direct-binary",
         value: 1,
       });
     });
@@ -274,22 +300,66 @@ describe("light capability module", () => {
   });
 
   describe("actions → dispatch the resolved Command through the sink", () => {
+    it.each([
+      [DeviceType.FLOODLIGHT, "T8420"],
+      [DeviceType.FLOODLIGHT, "T8420X"],
+      [DeviceType.FLOODLIGHT, undefined],
+      [DeviceType.FLOODLIGHT_CAMERA_8422, "T8422"],
+      [DeviceType.FLOODLIGHT_CAMERA_8424, "T8424"],
+    ])("uses the station-account scalar for type %s (model %s)", async (deviceType, model) => {
+      const floodlight = {
+        ...ctx(),
+        model,
+        deviceType,
+        paramIds: new Set([LIGHT_CMD.FLOODLIGHT_SWITCH]),
+      };
+      const { acts, sent } = bind<LightActions>("light", floodlight);
+      const on = {
+        kind: "set-param",
+        param: LIGHT_CMD.FLOODLIGHT_SWITCH,
+        value: 1,
+        channel: 0,
+        stationAccount: true,
+      };
+      const off = { ...on, value: 0 };
+
+      await acts.on!();
+      await acts.off!();
+      await acts.set!(true);
+      await acts.set!(false);
+      expect(sent).toEqual([on, off, on, off]);
+      expect(intent("light", true, floodlight)).toEqual(on);
+      expect(intent("light", false, floodlight)).toEqual(off);
+    });
+
     it("on() dispatches the resolved switch command; the derived setBrightness → direct-binary", async () => {
       const { acts, sent } = bind<LightActions>("light", ctx(2)); // int-string family
       await acts.on!();
       await acts.setBrightness!(40);
       expect(sent[0]).toMatchObject({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.FLOODLIGHT_SWITCH,
-        form: "int-string",
         channel: 2,
       });
       expect(sent[1]).toMatchObject({
         kind: "set-param",
+        stationAccount: true,
         param: LIGHT_CMD.SPOTLIGHT_BRIGHTNESS,
-        form: "direct-binary",
         value: 40,
       });
+    });
+
+    it.each([ctx(), jsonCtx()])("reflects successful on/off writes like set(boolean)", async (context) => {
+      const { acts, sent } = bind<LightActions>("light", context);
+      await acts.on!();
+      await acts.off!();
+      await acts.set!(true);
+      await acts.set!(false);
+
+      const on = { param: LIGHT_CMD.FLOODLIGHT_SWITCH, raw: "1" };
+      const off = { param: LIGHT_CMD.FLOODLIGHT_SWITCH, raw: "0" };
+      expect(sent.map(commandReflection)).toEqual([on, off, on, off]);
     });
 
     it("setAutoSpotlight(on) sends the 1422 composite; opts override the carried brightness/time/mode", async () => {
