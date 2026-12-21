@@ -6,6 +6,8 @@
  *
  * @module model/capabilities/bundle
  */
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { inflateRawSync } from "node:zlib";
 import { asBool, isStationSerial } from "../../core/util.js";
 import { encodeVarint, RawDpWriter } from "../../core/raw-dp-writer.js";
 import { aiotDp, setJson, setPayload } from "./access.js";
@@ -121,6 +123,34 @@ interface BundleRead {
   field?: { param: number; path?: string; message?: Messages; map?: Readonly<Record<string, string>> };
   /** A base64 report read as its UTF-8 text ({@link textOf}), through the named `transform` ({@link TRANSFORMS}). */
   text?: { param: number; asIs?: true; transform?: string };
+  /** A `getStatus` state table: the value of the last `[value, condition]` whose condition holds (`holds`). */
+  rules?: readonly (readonly [number, Cond])[];
+}
+
+/**
+ * A condition of a robot bundle's `getStatus` state table over the reported data points: `==` and `!=` compare
+ * as JS `==` does, `>` the data point as a number, `?` its truth, `&&` and `||` join, `false` never holds.
+ */
+type Cond =
+  | false
+  | readonly ["==" | "!=" | ">", number, string | number]
+  | readonly ["?", number]
+  | readonly ["&&" | "||", ...Cond[]];
+
+/**
+ * Whether `c` holds over the raw data points `raw` answers. A data point arrives as text, a boolean as `"1"`/`"0"`,
+ * so its truth is any text but `""`, `"0"` and `"false"`, and a number literal compares with the text as a number.
+ */
+function holds(c: Cond, raw: (param: number) => string | undefined): boolean {
+  if (c === false) return false;
+  if (c[0] === "&&") return c.slice(1).every((x) => holds(x as Cond, raw));
+  if (c[0] === "||") return c.slice(1).some((x) => holds(x as Cond, raw));
+  const [op, dp, value] = c as readonly [string, number, string | number];
+  const v = raw(dp);
+  if (op === "?") return v !== undefined && !["", "0", "false"].includes(v);
+  if (op === ">") return Number(v) > Number(value);
+  const eq = v !== undefined && (typeof value === "string" ? v === value : Number(v) === value);
+  return op === "==" ? eq : !eq;
 }
 
 /**
@@ -155,6 +185,13 @@ type Grouped<T> = Readonly<Record<string, T>>;
 interface BundleWires {
   /** The frames the writes share, a write naming one by its index here. */
   frames?: readonly BundleFrame[];
+  /**
+   * Data cut per product: each product code's `[byte offset, byte length]` in `bundle-wires.generated.bin`, its part
+   * this same shape as raw-deflated JSON, and `wires` absent here. See {@link wiresOf}.
+   */
+  at?: Readonly<Record<string, readonly [number, number]>>;
+  /** With `at`: per identifier, each distinct read's `order` and boolean polarity, for {@link readParams}. */
+  reads?: Readonly<Record<string, readonly BundleRead[]>>;
   wires: Readonly<
     Record<
       string,
@@ -172,6 +209,45 @@ interface BundleWires {
 
 const BUNDLE_WIRES = DATA as unknown as BundleWires;
 
+const NO_WIRES: BundleWires = { wires: {} };
+const products = new Map<string, BundleWires>();
+
+/**
+ * The wire data of `model`'s product. Cut per product, only the products a host has are ever parsed: parsing the
+ * whole table costs about 3 MB of resident memory that freeing it does not return. Data holding `wires` itself
+ * (a small corpus, a spec's) is used as it is.
+ */
+function wiresOf(model: string): BundleWires {
+  const at = BUNDLE_WIRES.at;
+  if (!at) return BUNDLE_WIRES;
+  let own = products.get(model);
+  if (!own) {
+    const part = Object.hasOwn(at, model) ? at[model] : undefined;
+    own = part ? (JSON.parse(inflateRawSync(readPart(...part)).toString()) as BundleWires) : NO_WIRES;
+    products.set(model, own);
+  }
+  return own;
+}
+
+/** The per-product data: beside this module, or where the build puts it beside the bundle. */
+const PARTS_FILE = ["./bundle-wires.generated.bin", "./model/capabilities/bundle-wires.generated.bin"]
+  .map((path) => new URL(path, import.meta.url))
+  .find((url) => existsSync(url));
+
+/** `length` bytes at `offset` of the per-product data. */
+function readPart(offset: number, length: number): Buffer {
+  if (!PARTS_FILE) throw new Error("bundle-wires.generated.bin is missing beside the bundle wire table");
+  const fd = openSync(PARTS_FILE, "r");
+  try {
+    const part = Buffer.alloc(length);
+    if (readSync(fd, part, 0, length, offset) !== length)
+      throw new Error("bundle-wires.generated.bin is shorter than the bundle wire table says");
+    return part;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** What {@link bundleEntry} selects: the write frames by value, the read, and whether the app's Java overrides both. */
 type BundleEntry = { write?: Record<string, BundleFrame>; read?: BundleRead; override?: string };
 
@@ -186,22 +262,23 @@ function variantOf(identifier: string, ctx: AvailabilityContext): string {
 }
 
 /**
- * The {@link BUNDLE_WIRES} write frames and read this device selects for `identifier`: its product (the code its thing
+ * The {@link wiresOf} write frames and read this device selects for `identifier`: its product (the code its thing
  * description is keyed by, else the record's model) and resolved variant, on the topology the bundles' `getConnectType`
  * gives it: standalone unless attached (a record naming a station serial is) or in outdoor mode (6271 on), else its
  * station's ({@link topologyOf}). The data holds the rows of the topologies its probes ran on; a device on another has
  * none, and nothing is sent or read for it.
  */
 export function bundleEntry(identifier: string, ctx: AvailabilityContext): BundleEntry | undefined {
-  const groups = BUNDLE_WIRES.wires[identifier];
   const model = ctx.things?.productCode ?? ctx.model ?? "";
+  const data = wiresOf(model);
+  const groups = data.wires[identifier];
   const entry = memberOf(groups, model + variantOf(identifier, ctx)) ?? memberOf(groups, model);
   const attached = ctx.homeBaseAttached ?? ctx.stationSerial !== undefined;
   const outdoor = ["1", "true"].includes(ctx.paramValue?.(6271) ?? "");
   const topology = attached && !outdoor ? topologyOf(ctx.stationSerial ?? "") : "standalone";
   const java = javaEntry(identifier, model, !attached);
   if (java) return java;
-  const frame = (f: BundleFrame | number) => (typeof f === "number" ? BUNDLE_WIRES.frames?.[f] : f);
+  const frame = (f: BundleFrame | number) => (typeof f === "number" ? data.frames?.[f] : f);
   const frames = (w: Grouped<BundleFrame | number> = {}) =>
     Object.fromEntries(Object.entries(w).flatMap(([k, f]) => (frame(f) ? [[k, frame(f)!]] : [])));
   const hex = Object.values(entry?.write ?? {}).some((w) => Object.values(frames(w)).some((f) => f.encoding === "hex"));
@@ -458,14 +535,15 @@ export function liveFrames(
   params: readonly (Readonly<Record<number, string>> | undefined)[],
   parentFirmware?: string,
 ): LiveFrames | undefined {
-  const byTopology = memberOf(BUNDLE_WIRES.live, model);
+  const data = wiresOf(model);
+  const byTopology = memberOf(data.live, model);
   const topology = topologyOf(parentSn);
   const entry =
     (parentFirmware && newerThan(parentFirmware, "4.2.0.0")
       ? memberOf(byTopology, `${topology}>4.2.0.0`)
       : undefined) ?? memberOf(byTopology, topology);
   if (!entry) return undefined;
-  const frames = BUNDLE_WIRES.frames ?? [];
+  const frames = data.frames ?? [];
   const ability = params.map((p) => p?.[1103]).find((v) => v !== undefined && /^[+-]?\d+$/.test(v));
   return {
     start: frames[entry.start]!,
@@ -492,13 +570,14 @@ export function rtcLiveFrames(
 ):
   | (Record<"start" | "stop", RtcLiveFrame> & Partial<Record<"startTB" | "talkStart" | "talkStop", RtcLiveFrame>>)
   | undefined {
-  const byTopology = memberOf(BUNDLE_WIRES.rtcLive, model);
+  const data = wiresOf(model);
+  const byTopology = memberOf(data.rtcLive, model);
   const topology = topologyOf(parentSn);
   // A `>4.2.0.0` entry holds only the frames that differ there.
   const base = memberOf(byTopology, topology);
   const entry = base && { ...base, ...(newerThan(parent, "4.2.0.0") && memberOf(byTopology, `${topology}>4.2.0.0`)) };
   const frame = (i: number): RtcLiveFrame => {
-    const { rtcSendRoute: r, ...f } = BUNDLE_WIRES.frames![i]!;
+    const { rtcSendRoute: r, ...f } = data.frames![i]!;
     const at = typeof r === "object" ? (newerThan(r.from, r.of === "own" ? own : parent) ? 0 : 1) : r;
     return at === undefined ? f : { ...f, rtcSendRoute: at };
   };
@@ -556,7 +635,7 @@ function timezoneWrite(id: string, ctx: CommandContext): Command | undefined {
 }
 
 /** A reported zone as the app maps it to an id: by its `|1.` sn, else its rule or id, else its last `|` part. */
-function timezoneRead(s: string): string {
+export function timezoneRead(s: string): string {
   const sn = s.split("|1.")[1]?.split("|")[0];
   const last = s.includes("/") ? s.split("|").at(-1) : undefined;
   const entries = Object.entries(ZONES);
@@ -1112,7 +1191,7 @@ function setProto(b: Uint8Array, sets: ReadonlyMap<string, unknown>): number[] |
       [...sets].flatMap(([p, v]) => (p.startsWith(`${key}.`) ? [[p.slice(key.length + 1), v]] : [])),
     );
     const v = sets.get(key);
-    // ponytail: a negative int32 (ten bytes in google-protobuf) is not written; add it when a template takes one.
+    // A negative int32 (ten bytes in google-protobuf) is not written; add it when a template takes one.
     const x = Number(v);
     const w = new RawDpWriter();
     const list = sets.get(String(field));
@@ -1437,7 +1516,7 @@ const privacyRect = (v: unknown, input: Row, td: Td) => {
   }
 };
 /** `DeviceMotionDetectionParser` v4/v7 (T8217 `{5,4}`, T85M0 `{5,6}`): type → bit, the two bits it owns being 0x8003. */
-// ponytail: one table for both products; read the mapping off the description's associatedValues if a third differs.
+// One table for both products; read the mapping off the description's associatedValues if a third differs.
 const HB3_TYPES: Record<number, number> = { 4: 0x8000, 5: 3, 6: 0x8000 };
 /** `doMotionDetectionTypeToCMDValue_HB3_V3`: the selection's bits over cached param `id`'s others; `strict`, a non-string throws. */
 const hb3 =
@@ -1686,8 +1765,8 @@ export function thingReadback(identifier: string, value: string, ctx: Availabili
 
 /**
  * `identifier`'s value as the bundle reads it from the params `raw` answers: the first `>` rank with a
- * reported param, the last reported of its `+` params, mapped; the description's default when none is.
- * `device_is_online` is worked out live ({@link AvailabilityContext.online}), never read.
+ * reported param, the last reported of its `+` params, mapped; the description's default when none is. A state
+ * table reads its value, none when no condition holds. `device_is_online` is worked out live ({@link AvailabilityContext.online}), never read.
  */
 export function thingRead(
   identifier: string,
@@ -1711,6 +1790,10 @@ export function thingRead(
   if (zones !== undefined && isOutOfViewZone(identifier, ctx)) return outOfViewZoneRead(zones);
   if (javaOverridden(identifier, ctx)) return undefined;
   const read = bundleEntry(identifier, ctx)?.read;
+  if (read?.rules) {
+    const value = read.rules.findLast(([, c]) => holds(c, raw))?.[0];
+    return value === undefined ? undefined : String(value);
+  }
   for (const rank of ranksOf(read)) {
     const param = rank.findLast((p) => raw(p) !== undefined);
     if (param !== undefined) return valueOn(read!, param, raw(param)!, raw);
@@ -1733,12 +1816,12 @@ const invertOn = (read: BundleRead | undefined, param: number): boolean => {
 function readParams(identifiers: readonly string[], enumRead: boolean): [param: number, invert?: boolean][] {
   const seen = new Map<string, [number, boolean?]>();
   for (const id of identifiers)
-    for (const entry of Object.values(BUNDLE_WIRES.wires[id] ?? {}))
-      for (const read of Object.values(entry.read ?? {}))
-        for (const p of ranksOf(read).flat()) {
-          const invert = enumRead ? undefined : invertOn(read, p);
-          seen.set(`${p}:${invert}`, [p, invert]);
-        }
+    for (const read of BUNDLE_WIRES.reads?.[id] ??
+      Object.values(BUNDLE_WIRES.wires?.[id] ?? {}).flatMap((entry) => Object.values(entry.read ?? {})))
+      for (const p of ranksOf(read).flat()) {
+        const invert = enumRead ? undefined : invertOn(read, p);
+        seen.set(`${p}:${invert}`, [p, invert]);
+      }
   return [...seen.values()];
 }
 

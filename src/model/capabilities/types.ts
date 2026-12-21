@@ -42,13 +42,6 @@ export interface DetectionSpec {
   modelHints?: RegExp[];
   codecs?: Codec[];
   detect?(rec: CloudRecord, codec: Codec): boolean;
-  /**
-   * Checked AFTER a match, and the capability is only granted when it holds. The detection fields
-   * are OR-ed evidence that a device *reports* something; this states what the SDK must know to
-   * actually speak it. A camera that reports a spotlight param whose switch wire is unconfirmed
-   * would otherwise be handed a control that throws on every press.
-   */
-  requires?(rec: CloudRecord, codec: Codec): boolean;
 }
 
 /**
@@ -104,7 +97,7 @@ export type InboundSignal =
       thumbnailUrl?: string;
       payload: Record<string, unknown>;
     }
-  | ({ source: "p2p-frame" } & CapabilityFrame)
+  | ({ source: "p2p-frame"; frame?: DpInboundFrame } & CapabilityFrame)
   | { source: "poll"; deviceSn: string; paramType: number; from?: string; to?: string; params: Record<number, string> }
   // Secure-MQTT realtime. `raw` is the untouched message; `frame` is present when the transport
   // recognised it as a DP TLV frame and unwrapped it, so a capability reads tags without owning any

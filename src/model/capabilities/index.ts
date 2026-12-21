@@ -325,14 +325,6 @@ export function detectCapabilities(rec: CloudRecord, codec?: Codec): Capability[
       }
     }
 
-    if (matched && d.requires && codec !== undefined) {
-      try {
-        matched = d.requires(rec, codec) === true;
-      } catch {
-        matched = false;
-      }
-    }
-
     if (matched) found.add(m.capability);
   }
 
@@ -832,7 +824,7 @@ export interface DeviceEventMap {
 export interface DeviceActionMap {
   /** Wearable measurements and status codes received from its paired base. */
   smartSock: SmartSockActions;
-  /** Pan/tilt/zoom control: `rotate(dir, step)` + `left`/`right`/`up`/`down`, `rotate360`, `zoom`, preset() namespace (goto/preview/save/setDefault/delete/list/image). */
+  /** Pan/tilt/zoom control: `rotate(dir, step)` + `left`/`right`/`up`/`down`, `rotate360`, `calibrate`, `zoom`, preset() namespace (goto/preview/save/setDefault/delete/list/image). */
   ptz: PtzActions;
   /** Floodlight/spotlight: `on`/`off`/`set`, `setBrightness`/`setColorTemp`/`setEnabled`, `setAutoSpotlight`. */
   light: LightActions;
