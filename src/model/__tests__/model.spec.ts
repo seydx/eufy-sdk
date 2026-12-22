@@ -28,11 +28,12 @@ import { parseThingsList } from "../capabilities/thing-description.js";
 // The product's settings-bundle data, synthetic: the spec is about the code, not the shipped data.
 vi.mock("../../model/capabilities/bundle-wires.generated.json", async () => {
   const f = await import("../../model/capabilities/__tests__/bundle-fixture.js");
-  return f.bundleData("T8124R T8114", {
+  return f.bundleData("T8124R T8114 T8214", {
     led_on_off: f.toggle(1045),
     microphone_on_off: f.toggle(1240),
     speaker_on_off: f.toggle(1241),
     audio_recording_on_off: f.toggle(1288),
+    device_chime_hb_alert_switch: f.toggle(1702),
   });
 });
 
@@ -65,6 +66,11 @@ describe("classify (device_type → codec)", () => {
 
   it("falls back to model code, then defaults to camera", () => {
     expect(classify({ model: "T8030" })).toBe("station");
+    // The Wi-Fi Doorbell Chime 2, which the cloud lists under a device type outside the security space.
+    const chime = resolveDevice({ model: "T8026", deviceType: 600, params: { 1230: "80" } });
+    expect(chime.codec).toBe("station");
+    for (const cap of ["camera", "video", "snapshot", "motion", "person_detection"])
+      expect(chime.capabilities).not.toContain(cap);
     expect(classify({ model: "T85ZZ" })).toBe("lock");
     expect(classify({})).toBe("camera"); // safe read-only default
   });
@@ -349,7 +355,11 @@ describe("encoded params decode to structured values", () => {
 
 describe("doorbell — confirmed against real T8214", () => {
   it("uses the real 1702-1719 ids (mega), not the stale 2015/2022/1306 guesses", () => {
-    const r = resolveDevice({ model: "T8214", deviceType: 5 });
+    const r = resolveDevice({
+      model: "T8214",
+      deviceType: 5,
+      things: described("T8214", "device_chime_hb_alert_switch"),
+    });
     expect(r.capabilities).toContain("doorbell");
     const chime = r.properties.find((p) => p.name === "chimeSwitch");
     expect(chime?.paramType).toBe(1702);
@@ -437,6 +447,7 @@ describe("doorbell — confirmed against real T8214", () => {
     const dev = Device.fromRecord("T8214DB", {
       model: "T8214",
       deviceType: 5,
+      things: described("T8214", "device_chime_hb_alert_switch"),
       params: { 1702: "1", 1708: "80", 1710: '{"notification_ring_onoff":1}' },
     });
     expect(dev.getProperty("chimeSwitch")?.value).toBe(true);
@@ -541,7 +552,12 @@ describe("param dictionary — full real-device coverage", () => {
 
 describe("inspectParams — enrichment export", () => {
   const rep = inspectParams(
-    { model: "T8214", deviceType: 5, params: { 1702: "1", 1101: "77", 987654: "raw" } },
+    {
+      model: "T8214",
+      deviceType: 5,
+      things: described("T8214", "device_chime_hb_alert_switch"),
+      params: { 1702: "1", 1101: "77", 987654: "raw" },
+    },
     "T8214SN",
   );
 

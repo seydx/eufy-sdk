@@ -159,35 +159,19 @@ describe("LiveStream", () => {
     expect(frames[0].codec).toBe("h264");
   });
 
-  it("emits audio with its 16-byte header stripped, carrying the declared codec and source timestamp", () => {
+  it("emits audio with its 16-byte header stripped, carrying the declared codec and the u64 Unix ms timestamp", () => {
     const { session, live } = mk();
     const audio: any[] = [];
     live.on("audio", (f) => audio.push(f));
     live.start();
     const payload = Buffer.from([10, 11, 12, 13]);
     const frame = p2pAudioFrame(0, payload);
-    frame.data?.writeUInt32LE(1033788751, 8);
+    frame.data?.writeBigUInt64LE(1_700_000_000_000n, 8);
     session.push(frame as any);
     expect(audio).toHaveLength(1);
-    expect(audio[0].sourceTimestamp).toBe(1033788751);
+    expect(audio[0].sourceTimestamp).toBe(1_700_000_000_000);
     expect(audio[0].codec).toBe("aac-lc");
     expect(audio[0].data.equals(payload)).toBe(true);
-  });
-
-  it("carries the source timestamps on video and audio, from one clock", () => {
-    const { session, live } = mk();
-    const video: any[] = [];
-    const audio: any[] = [];
-    live.on("video", (f) => video.push(f));
-    live.on("audio", (f) => audio.push(f));
-    live.start();
-
-    session.push(p2pVideoFrame({ keyframe: true, nal: Buffer.from([0x67, 1]), timestamp: 488_643_540 }));
-    session.push(p2pAudioFrame(0, Buffer.from([1, 2]), 0, 488_643_594) as any);
-    session.push(p2pVideoFrame({ keyframe: false, nal: Buffer.from([0x41, 1]), timestamp: 488_643_606 }));
-
-    expect(video.map((f) => f.sourceTimestamp)).toEqual([488_643_540, 488_643_606]);
-    expect(audio.map((f) => f.sourceTimestamp)).toEqual([488_643_594]);
   });
 
   it("emits nothing for an audio frame with no bytes past its header", () => {
