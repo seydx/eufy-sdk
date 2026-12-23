@@ -533,8 +533,8 @@ function newerThan(a: string, b: string): boolean {
  * `model` under `parentSn` (its own serial when it is its own station), with the ability the app reads off the
  * first of `params` (the parent's, then the device's) whose param 1103 is an integer
  * (`DefaultLiveMediaStrategy.getDeviceAbilityData`). A product given the parent's `firmware_main_version`
- * (`parentFirmware`) takes its `<topology>>4.2.0.0` frames above that version. `undefined` for a product the
- * bundles give no live view.
+ * (`parentFirmware`) takes its `<topology>>4.2.0.0` frames above that version. A product no bundle covers that the
+ * app opens on its legacy player has the generator's legacy rows. `undefined` for a product with neither.
  */
 export function liveFrames(
   model: string,
@@ -1867,10 +1867,15 @@ export const wired = (identifier: string, value: (v: boolean | number | string) 
  *
  * A boolean member writes `"1"`/`"0"` and reads each param with the polarity the bundle's map gives it. An
  * `enumerated` member's value is the app's UI value, the description's own: it reads `map[raw]` (a quality
- * config through its decoder) and writes the UI values this topology has a frame for, labelled as the
- * description names them, a `bool` property's 0/1 as Off/On.
+ * config through its decoder) and writes the UI values this topology has a frame for, labelled `names(ctx)[value]`
+ * where the app titles the value itself, else as the description names it, a `bool` property's 0/1 as Off/On.
  */
-export function bundled(identifiers: readonly string[], param: number, enumerated = false) {
+export function bundled(
+  identifiers: readonly string[],
+  param: number,
+  enumerated = false,
+  names: (ctx: AvailabilityContext) => Record<number, string> = () => ({}),
+) {
   const id = (ctx: AvailabilityContext) => identifiers.find((i) => ctx.things?.properties[i]);
   const entry = (ctx: AvailabilityContext) => {
     const i = id(ctx);
@@ -1915,7 +1920,8 @@ export function bundled(identifiers: readonly string[], param: number, enumerate
       const members = listed(ctx)?.length
         ? listed(ctx)!
         : writeDomain(ctx).map((v) => ({ value: String(v), desc: "" }));
-      const options = members.map((m) => [Number(m.value), m.desc.trim()] as const);
+      const titles = names(ctx);
+      const options = members.map((m) => [Number(m.value), titles[Number(m.value)] ?? m.desc.trim()] as const);
       const named = options.filter(([, label]) => label);
       return named.length ? Object.fromEntries(named) : undefined;
     },
