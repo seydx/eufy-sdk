@@ -6,7 +6,7 @@ import { LockPushEvent } from "../push-events.js";
 import { describeDevice } from "./access.js";
 import { thingWrite, timezoneRead } from "./bundle.js";
 import { method, propertiesOf, provided, type Members, type Surface } from "./members.js";
-import type { CapabilityModule, CommandContext, InboundSignal } from "./types.js";
+import type { AvailabilityContext, CapabilityModule, CommandContext, InboundSignal } from "./types.js";
 import type {
   Command,
   CommandSink,
@@ -118,6 +118,14 @@ function actuate(engage: boolean, ctx: CommandContext, sink: CommandSink): Promi
 const nativeMqtt = (ctx: CommandContext): boolean =>
   lockMqttWire(ctx.model, !(ctx.homeBaseAttached ?? ctx.stationSerial !== undefined)) === "native";
 
+/**
+ * Whether a lock's charge reads on 1101. The app reads a lock behind a station on 1101 and a standalone lock on 6001,
+ * the param its status notify lands on (`ESLLockHelper.getStationLockBatteryLevel` / `getWifiLockBatteryLevel`); both
+ * write one `battery`, so a stale 1101 would overwrite it. A standalone lock that never reported 6001 keeps 1101.
+ */
+export const readsStandardBattery = (ctx: AvailabilityContext): boolean =>
+  (ctx.homeBaseAttached ?? ctx.stationSerial !== undefined) || !ctx.paramIds?.has(6001);
+
 const tlv = (tag: number, value: Buffer) => ({ tag, value });
 
 /**
@@ -219,10 +227,9 @@ function nativeReport(signal: InboundSignal): Record<string, unknown> | undefine
 
 /**
  * The keypad's `ff09` opcodes and the envelope `apiCommand` the app sends them under on a C33, C30 and S3: add a code,
- * change one or read it back by its password id (QUERY_PW, the code in `a1`), and delete a user with every code
- * stored under it.
+ * change one, and delete a user with every code stored under it.
  */
-const KEYPAD = { add: 0x24, change: 0x26, readBack: 0x27, delete: 0x2d, apiCommand: 6012 } as const;
+const KEYPAD = { add: 0x24, change: 0x26, delete: 0x2d, apiCommand: 6012 } as const;
 
 /**
  * The locks that take keypad codes over `ff09`: the Smart Lock C33, C30 and C220 and the FamiLock S3. The C220 takes
@@ -418,9 +425,8 @@ export type KeypadValidity =
  * stores the code under it and answers the code's password id in `a1`, and the cloud records that id in upper-case
  * hex with `schedule`, the window's cloud record. The frame's fields are the code in ASCII, the window's user type,
  * `A5`–`A9` and single-use flag, the name, the short id and the window's validity. A code that is not digits rejects
- * before anything is sent. An add the lock does not answer in time is read back under the short id, the password id
- * the lock answers an add with: the code there completes the add. A failure after the user is created names it, and
- * what the lock may hold; a lock refusal leaves it holding no code, as the app does.
+ * before anything is sent. A failure after the user is created names it and keeps it, as the app does; an add the lock
+ * does not answer may have stored the code.
  */
 async function addPasscode(
   users: DeviceUserDirectory,
@@ -448,15 +454,8 @@ async function addPasscode(
       if (id?.length !== 2) throw new Error(`lock.addPasscode: the reply carries no password id (${remains})`);
       return id.toString("hex").toUpperCase();
     },
-    async (e: Error) => {
-      const held = await exchange(KEYPAD.readBack, KEYPAD.apiCommand, [Buffer.from(shortUserId, "hex")]).catch(
-        () => undefined,
-      );
-      if (held?.status === 0 && held.fields.get(0xa1)?.toString("ascii") === passcode) return shortUserId.toUpperCase();
-      const lock = held
-        ? `holds no such code under ${shortUserId}`
-        : `may hold it under ${shortUserId}, answering no read-back`;
-      throw new Error(`lock.addPasscode: ${e.message}; the lock ${lock} (${remains})`, { cause: e });
+    (e: Error) => {
+      throw new Error(`lock.addPasscode: ${e.message}; the lock may hold the code (${remains})`, { cause: e });
     },
   );
   await users.savePassword(shortUserId, passwordId, schedule).catch((e: Error) => {
@@ -548,10 +547,12 @@ export const LOCK_MEMBERS = {
   /**
    * Cell charge as a percentage, on param 1101 or smart-lock param 6001. Named `battery`
    * within this capability rather than deferring to the `battery` capability: a lock resolves as a lock,
-   * so the accessor is `dev.lock().battery`.
+   * so the accessor is `dev.lock().battery`. A standalone lock that reports 6001 reads it alone, as the app does
+   * ({@link readsStandardBattery}).
    */
   battery: {
     param: 1101,
+    readAvailable: readsStandardBattery,
     readAliases: [{ paramType: 6001 }],
     type: "number",
     unit: "%",
