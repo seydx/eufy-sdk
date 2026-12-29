@@ -409,7 +409,7 @@ export class EufyMega extends EventEmitter {
       sessionPerCamera: opts.sessionPerCamera ?? true,
       listDevices: () => this.registry.list(),
       ensureDevices: async () => {
-        await this.registry.getDevices();
+        await this.registry.getDevices(false);
       },
       onConnect: (sn) => {
         this.stationReopens.get(sn)?.timer.cancel();
@@ -440,7 +440,7 @@ export class EufyMega extends EventEmitter {
       logger: opts.logger,
       listDevices: () => this.registry.list(),
       ensureDevices: async () => {
-        await this.registry.getDevices();
+        await this.registry.getDevices(false);
       },
       onCommandAck: (info) => this.emit("commandAck", info as EufyMegaEventMap["commandAck"][0]),
       onError: (e) => this.reportError(e),
@@ -589,7 +589,7 @@ export class EufyMega extends EventEmitter {
     if (this.registry.hasRealtimeState(sn)) return;
     const timeoutMs = this.opts.stateSnapshotMs ?? 4000;
     if (timeoutMs <= 0) return;
-    if (!this.registry.list().length) await this.getDevices();
+    if (!this.registry.list().length) await this.lookupDevices();
     const dev = this.registry.list().find((d) => d.sn === sn);
     if (!dev || dev.realtime !== "smqtt") return;
     const caps = this.registry.capabilitiesForDevice(sn);
@@ -1048,7 +1048,10 @@ export class EufyMega extends EventEmitter {
    * current. With nothing retained the refusal stands.
    */
   private mediaProviderFor(sn: string): MediaProvider {
-    const media = this.rtcMediaFor(sn) ?? this.p2p.mediaProviderFor(sn);
+    const media: MediaProvider = {
+      ...(this.rtcMediaFor(sn) ?? this.p2p.mediaProviderFor(sn)),
+      voiceClips: () => this.mega.getVoiceClips(sn),
+    };
     const cache = this.storedImages;
     if (!cache) return media;
     const retainedStill = () => {
@@ -1221,7 +1224,8 @@ export class EufyMega extends EventEmitter {
    * The RTC media of a device on an RTC route: the station's own on channel 0 unless its record states one, an
    * attached camera's when its `device_channel` resolves back to it on the station; `undefined` otherwise. Its view
    * starts and stops with the bundle's RTC player frames for its product under the station ({@link rtcLiveFrames}), its
-   * lenses those its param 9240 lists ({@link lensIds}).
+   * lenses those its param 9240 lists ({@link lensIds}). A query goes where the device's `1350` does, which is P2P for
+   * a T8223 or T8224 behind a station that lists sub-devices.
    */
   private rtcMediaFor(sn: string): MediaProvider | undefined {
     const route = this.rtcRouteFor(sn, "live");
@@ -1239,7 +1243,13 @@ export class EufyMega extends EventEmitter {
     const live = device
       ? rtcLiveFrames(thingCode(device), route.stationSn, { own: firmware(sn), parent: firmware(route.stationSn) })
       : undefined;
-    return this.rtc.mediaProviderFor({ ...route, cameraSn: sn, channel, live, ...(sensors && { sensors }) });
+    return {
+      ...this.rtc.mediaProviderFor({ ...route, cameraSn: sn, channel, live, ...(sensors && { sensors }) }),
+      p2pQuery: (subCmd, opts) => {
+        const query = this.rtcRouteFor(sn, { cmd: 1350, sub: subCmd, channel });
+        return query ? this.rtc.query(query, channel, subCmd, opts) : this.p2p.p2pQuery(sn, subCmd, opts);
+      },
+    };
   }
 
   /**
@@ -1286,7 +1296,15 @@ export class EufyMega extends EventEmitter {
    * standalone battery cameras.
    */
   async getDevices(): Promise<EufyDevice[]> {
-    const devices = await this.registry.getDevices();
+    return this.lookupDevices(true);
+  }
+
+  /**
+   * The device list with each Tuya vacuum registered under its Tuya id; `readParams` reads params from every root
+   * device as {@link getDevices} does. The client's own lookups leave it off.
+   */
+  private async lookupDevices(readParams = false): Promise<EufyDevice[]> {
+    const devices = await this.registry.getDevices(readParams);
     for (const dev of devices) {
       if (!isTuyaVacuum(dev)) continue;
       const raw = (dev.raw ?? {}) as Record<string, unknown>;
@@ -1350,7 +1368,7 @@ export class EufyMega extends EventEmitter {
    * caller-tunable. A camera whose 1145 goes over the station's RTC route is read there, as the app's request is.
    */
   async reportedRtspUrl(sn: string): Promise<string | undefined> {
-    if (!this.registry.list().length) await this.getDevices().catch(() => undefined);
+    if (!this.registry.list().length) await this.lookupDevices().catch(() => undefined);
     const raw = this.stationOf(sn).target?.raw as { device_channel?: unknown } | undefined;
     const channel = typeof raw?.device_channel === "number" ? raw.device_channel : 0;
     const route = this.rtcRouteFor(sn, { cmd: 1145, sub: 0, channel });
@@ -1410,7 +1428,7 @@ export class EufyMega extends EventEmitter {
    * `CommandContext.adminUserId`'s own doc: "present on lock-family devices, absent elsewhere").
    *
    * It earns its own boundary because `GET_SETTINGS` is a request/reply query that neither
-   * `CommandSink` (write-only) nor `MediaProvider.p2pQuery` (P2P-only, no decrypt) fits. Named for the
+   * `CommandSink` (write-only) nor `MediaProvider.p2pQuery` (no decrypt) fits. Named for the
    * frame family rather than the capability, so this facade stays capability-neutral like the layers
    * below it — see `CapabilityModule.actions`'s doc before adding another. `exchange` takes the same transport.
    */
@@ -1812,7 +1830,7 @@ export class EufyMega extends EventEmitter {
    * — an already-open session resolves immediately.
    */
   async connectStation(deviceSn: string, signal?: AbortSignal): Promise<void> {
-    if (!this.registry.list().length) await this.getDevices();
+    if (!this.registry.list().length) await this.lookupDevices();
     await this.p2p.ensureStation(this.p2p.stationKeyOf(deviceSn), signal);
   }
 
@@ -1947,7 +1965,7 @@ export class EufyMega extends EventEmitter {
   private async startMqtt(scope: MqttScope): Promise<SecureMqtt> {
     const auth = this.mega.auth;
     if (!auth) throw new Error("login() first");
-    if (!this.registry.list().length) await this.getDevices();
+    if (!this.registry.list().length) await this.lookupDevices();
     const creds = await this.getUserMqttInfo(scope === "default" ? undefined : scope);
     if (scope === "default") {
       // The clean line's `MqttConnectionNew`: `android-{app_name}-{user_id}-{mqttUUID}{endpoint:8883 without "-"}`, the
@@ -2206,7 +2224,7 @@ export class EufyMega extends EventEmitter {
     op: string,
     stationSn: string,
   ): Promise<{ station: string; accountId: string; route: RtcRoute | undefined }> {
-    if (!this.registry.list().length) await this.getDevices();
+    if (!this.registry.list().length) await this.lookupDevices();
     const station = this.p2p.stationKeyOf(stationSn);
     const found = this.stationOf(station);
     if (!found.station) throw new Error(`${op}: ${station} is not in the device list`);
@@ -2362,7 +2380,7 @@ export class EufyMega extends EventEmitter {
     const config = await this.mega.post<{ station_sns?: string[] }>("butler", "/app/butler/get_home_config", {
       house_id: houseId,
     });
-    const devices = this.registry.list().length ? this.registry.list() : await this.getDevices();
+    const devices = this.registry.list().length ? this.registry.list() : await this.lookupDevices();
     const named = devices.filter((d) => config?.station_sns?.includes(d.sn));
     const stations = named.length ? named : devices.filter((d) => d.houseId === houseId && armedWithHouse(d));
     const writes = await Promise.all(
@@ -2665,7 +2683,7 @@ export class EufyMega extends EventEmitter {
     const account = this.mega.auth?.userId;
     if (!account) return;
     try {
-      if (!this.registry.list().length) await this.registry.getDevices();
+      if (!this.registry.list().length) await this.registry.getDevices(false);
       if (this.mega.auth?.userId !== account) return;
       const caps = this.registry.capabilitiesForDevice(deviceSn);
       if (caps && hasProvidedAction(caps, "snapshotStored")) {
