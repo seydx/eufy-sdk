@@ -169,6 +169,23 @@ describe("light capability module", () => {
       });
     });
 
+    it("preserves T8172 schedules when switching motion activation", async () => {
+      const { acts, sent } = bind<LightActions>("light", { ...jsonCtx(3), model: "T8172" });
+      await acts.setAutoSpotlight!(true);
+      await acts.setAutoSpotlight!(false);
+      expect(() => acts.setAutoSpotlight!(true, { time: 120 })).toThrow(/not supported/);
+      expect(sent).toHaveLength(2);
+      for (const [index, command] of sent.entries()) {
+        expect(command).toMatchObject({
+          kind: "set-payload",
+          cmd: LIGHT_CMD.MOTION_ACTIVATE_LIGHT,
+          channel: 3,
+          mValue3: 0,
+        });
+        expect((command as Extract<Command, { kind: "set-payload" }>).payload).toEqual({ enable: 1 - index });
+      }
+    });
+
     it("setAutoSpotlight(on) sends the 1422 composite; opts override the carried brightness/time/mode", async () => {
       const sent: Command[] = [];
       const acts = LIGHT.actions!({

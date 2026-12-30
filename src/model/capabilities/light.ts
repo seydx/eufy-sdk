@@ -87,12 +87,18 @@ const BRIGHTNESS_MIN = 1;
 const BRIGHTNESS_MAX = 100;
 
 /**
- * Build the SET_PAYLOAD command for the motion-activated light (1422). The device wants the FULL composite
+ * Build the SET_PAYLOAD command for the motion-activated light (1422). Except on T8172, devices use the composite
  * config every time (see {@link AutoSpotlightOptions}); `enable` is the on/off. The captured frame sends
  * mChannel = device channel + mValue3 0 with no channel inside the payload — so `setPayload(..., 0)` leaves
  * `channel` at ctx.channel. Vendor's key `longtitude` is misspelled on the wire; we match it exactly.
  */
 function autoSpotlightCommand(on: boolean, ctx: CommandContext, opts: AutoSpotlightOptions = {}): Command {
+  if (ctx.model === "T8172") {
+    // The S4 motion light toggle carries only enable. Composite defaults would replace the schedule.
+    if (Object.keys(opts).length)
+      throw new Error("S4 motion light schedule/brightness is not supported by this command");
+    return setPayload(LIGHT_CMD.MOTION_ACTIVATE_LIGHT, { enable: on ? 1 : 0 }, ctx, 0);
+  }
   return setPayload(
     LIGHT_CMD.MOTION_ACTIVATE_LIGHT,
     {
