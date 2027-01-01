@@ -227,7 +227,7 @@ export interface EufyMega {
 }
 
 /** Station models whose storage report {@link EufyMega.readStationStorage} reads. */
-const STORAGE_REPORT_MODELS: ReadonlySet<string> = new Set(["T8030"]);
+const STORAGE_REPORT_MODELS: ReadonlySet<string> = new Set(["T8030", "T8N00"]);
 
 /**
  * The package entry point — one client per Anker eufy account. Handles the {@link login} state machine
@@ -428,7 +428,7 @@ export class EufyMega extends EventEmitter {
     this.rtc = new RtcCommandRouter({
       userId: () => this.mega.auth?.userId,
       appId: this.mega.openudid,
-      tokens: { get: (sn) => this.mega.rtcToken(sn), set: (sn, t) => this.mega.saveRtcToken(sn, t) },
+      tokens: { get: (key) => this.mega.rtcToken(key), set: (key, t) => this.mega.saveRtcToken(key, t) },
       logger: opts.logger,
       ffmpegPath: opts.ffmpegPath,
       onError: (e) => this.reportError(e),
@@ -1224,8 +1224,8 @@ export class EufyMega extends EventEmitter {
    * The RTC media of a device on an RTC route: the station's own on channel 0 unless its record states one, an
    * attached camera's when its `device_channel` resolves back to it on the station; `undefined` otherwise. Its view
    * starts and stops with the bundle's RTC player frames for its product under the station ({@link rtcLiveFrames}), its
-   * lenses those its param 9240 lists ({@link lensIds}). A query goes where the device's `1350` does, which is P2P for
-   * a T8223 or T8224 behind a station that lists sub-devices.
+   * lenses those its param 9240 lists ({@link lensIds}). A query goes where the device's `1350` or `1700` does, which
+   * is P2P for a T8223 or T8224 behind a station that lists sub-devices.
    */
   private rtcMediaFor(sn: string): MediaProvider | undefined {
     const route = this.rtcRouteFor(sn, "live");
@@ -1248,6 +1248,12 @@ export class EufyMega extends EventEmitter {
       p2pQuery: (subCmd, opts) => {
         const query = this.rtcRouteFor(sn, { cmd: 1350, sub: subCmd, channel });
         return query ? this.rtc.query(query, channel, subCmd, opts) : this.p2p.p2pQuery(sn, subCmd, opts);
+      },
+      p2pControlQuery: (param, data, opts) => {
+        const query = this.rtcRouteFor(sn, { cmd: 1700, sub: param, channel });
+        return query
+          ? this.rtc.controlQuery(query, channel, param, data, opts)
+          : this.p2p.p2pControlQuery(sn, param, data, opts);
       },
     };
   }
@@ -1290,13 +1296,21 @@ export class EufyMega extends EventEmitter {
    *
    * A partial cloud outage still resolves, with the devices that answered plus the ones already known — but a
    * session the cloud has rejected REJECTS, with {@link SessionExpiredError}. An empty list would be
-   * indistinguishable from an account with no devices.
+   * indistinguishable from an account with no devices. {@link deviceListComplete} tells the two resolutions apart.
    *
    * Each call also reads params over P2P from every root device (see `getParamsOnRefresh`), which wakes
    * standalone battery cameras.
    */
   async getDevices(): Promise<EufyDevice[]> {
     return this.lookupDevices(true);
+  }
+
+  /**
+   * Whether the list {@link getDevices} last resolved answered every house and device-list query: `false` until one
+   * does, and after a pass that lost one, whose list is then the devices that answered plus the ones already known.
+   */
+  get deviceListComplete(): boolean {
+    return !this.registry.lastRefreshPartial;
   }
 
   /**
@@ -2145,16 +2159,21 @@ export class EufyMega extends EventEmitter {
   }
 
   /**
-   * A HomeBase 3's storage report, read over its P2P session.
+   * A station's storage report, read over P2P for a HomeBase 3 or RTC for a T8N00. An attached
+   * camera's serial resolves to its station.
    *
-   * Rejects on a serial not in the device list, on a station other than a T8030, on a record stating no
-   * `admin_user_id`, on a station that cannot be reached, on a report the station refuses, and on the
-   * reply not arriving in time.
+   * Rejects on an unknown or unsupported station, a missing account or route, a station that cannot
+   * be reached, a refused report or a reply that does not arrive in time.
    */
   async readStationStorage(stationSn: string, opts: StationReadOptions = {}): Promise<StationStorage> {
-    const { station, accountId } = await this.stationReadTarget("readStationStorage", stationSn);
+    const { station, accountId, route } = await this.stationReadTarget("readStationStorage", stationSn);
     const model = this.registry.list().find((d) => d.sn === station)?.model;
-    if (!model || !STORAGE_REPORT_MODELS.has(model)) throw new Error(`readStationStorage: ${station} is not a T8030`);
+    if (!model || !STORAGE_REPORT_MODELS.has(model))
+      throw new Error(`readStationStorage: ${station} is not a T8030 or T8N00`);
+    if (model === "T8N00") {
+      if (route?.stationSn !== station) throw new Error(`readStationStorage: no RTC route for ${station}`);
+      return parseStationStorage(await this.rtc.readStorageInfo(route, opts));
+    }
     await this.p2p.ensureStation(station, opts.signal);
     const session = this.p2p.getSessions().get(station);
     if (!session) throw new Error(`readStationStorage: no P2P session for ${station}`);

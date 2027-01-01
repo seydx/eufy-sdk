@@ -79,8 +79,10 @@ import { captureSnapshotFromShared, recordClip } from "./media.js";
 import {
   RECORDING_STATIONS,
   STANDALONE_RECORDING_CAMERAS,
+  RecordingDecoder,
   decodeRecording,
   receiveRecording,
+  type RecordingFrame,
   recordingKeyframeKey,
   type RecordingStation,
   type RecordingTransfer,
@@ -307,6 +309,19 @@ function sameLiveOpt(a: unknown, b: unknown): boolean {
 }
 
 /** The P2P session + routing params resolved for a device serial (see {@link P2PCommandRouter.resolveSession}). */
+/**
+ * A `get_ciphers` answer without its key material: the entry count, then per entry its `cipher_id` and the length of
+ * `ecc_private_key` and `private_key`, or `absent`.
+ */
+function describeCiphers(ciphers: readonly Record<string, unknown>[]): string {
+  const len = (v: unknown) => (typeof v === "string" && v ? `${v.length} chars` : "absent");
+  const entries = ciphers.map(
+    (c) =>
+      `cipher_id ${String(c.cipher_id)}: ecc_private_key ${len(c.ecc_private_key)}, private_key ${len(c.private_key)}`,
+  );
+  return `${ciphers.length} ${ciphers.length === 1 ? "entry" : "entries"}${entries.length ? ` [${entries.join("; ")}]` : ""}`;
+}
+
 /** `x` as JSON, a `"$userId"` a bundle's parser put in it (`ZoneInfo.account`) the account id, as the 1350 envelope fills it. */
 const withUser = (x: unknown, accountId: string) => JSON.stringify(x, (_, v) => (v === "$userId" ? accountId : v));
 
@@ -365,9 +380,10 @@ export interface P2PRouterDeps {
   sessionPerCamera?: boolean;
 }
 
-/** The key a camera's own media connection is filed under ({@link P2PRouterDeps.sessionPerCamera}). */
-const mediaKeyOf = (parentSn: string, channel: number) => `${parentSn}#live:${channel}`;
-const isMediaKey = (key: string) => key.includes("#live:");
+/** The key a camera's own media connection is filed under, over P2P and RTC ({@link P2PRouterDeps.sessionPerCamera}). */
+export const mediaKeyOf = (parentSn: string, channel: number) => `${parentSn}#live:${channel}`;
+/** Whether `key` names a camera's own media connection rather than a station's. */
+export const isMediaKey = (key: string) => key.includes("#live:");
 
 export class P2PCommandRouter {
   /** P2P sessions per key, opened on demand. */
@@ -674,6 +690,8 @@ export class P2PCommandRouter {
    * from the cache under `${userId}_${cipherId}`, else from `data[0]` of a `get_ciphers` call, asked at most twice
    * while no key comes back; a call that fails ends the lookup. Version 8 asks with `station_sn` and keeps
    * `ecc_private_key`; any other version asks with `sn` and keeps `private_key`. Only a non-empty key is cached.
+   * Each answer is logged at debug by {@link describeCiphers}, with the serial field asked by and whether the user id
+   * asked for is the signed-in account's; no key material is logged.
    */
   private async cipherKeyFor(
     cipherId: number,
@@ -686,7 +704,13 @@ export class P2PCommandRouter {
     const ecc = version === 8;
     try {
       for (let pass = 0; pass < 2; pass++) {
-        const [cipher] = await this.deps.mega.getCiphers([cipherId], userId, stationSn, ecc ? "station_sn" : "sn");
+        const field = ecc ? "station_sn" : "sn";
+        const ciphers = await this.deps.mega.getCiphers([cipherId], userId, stationSn, field);
+        const who = userId === this.deps.mega.auth?.userId ? "the signed-in account" : "another account";
+        (this.deps.logger ?? noopLogger).debug(
+          `[p2p] ${stationSn} get_ciphers ${cipherId} by ${field} for ${who}, pass ${pass + 1}: ${describeCiphers(ciphers)}`,
+        );
+        const [cipher] = ciphers;
         const key = ecc ? cipher?.ecc_private_key : cipher?.private_key;
         if (key) {
           this.cipherKeyCache.set(cacheKey, key);
@@ -1005,7 +1029,8 @@ export class P2PCommandRouter {
 
   /**
    * Download one recording `station` holds for the attached camera `sn`, then decode it
-   * ({@link decodeRecording}). `station` is the entry {@link mediaProviderFor} bound. Downloads queue per
+   * ({@link decodeRecording}), or with `opts.sink` decode it frame by frame into the sink as it arrives
+   * ({@link RecordingDecoder}). `station` is the entry {@link mediaProviderFor} bound. Downloads queue per
    * station: the station streams one recording at a time on the camera's channel, so a download starts only
    * once the previous one has drained ({@link RecordingTransfer.drained}), even when that one's caller already
    * has its answer. An abort while waiting rejects without sending anything; an abort mid-transfer rejects at
@@ -1077,6 +1102,16 @@ export class P2PCommandRouter {
     if (station.sealed && !eccKey) {
       throw new RecordingDownloadError("key-unavailable", `cipher ${opts.cipherId} could not be obtained`);
     }
+    const stationRecord = this.recordFor(parentSn);
+    const stationDid = stationRecord?.p2pDid ?? (stationRecord?.raw as { p2p_did?: string } | undefined)?.p2p_did ?? "";
+    const keyframeKeyFrom = (reply: Buffer | undefined) => {
+      if (!station.keyframeHead) return undefined;
+      const key = recordingKeyframeKey(reply, parentSn, stationDid);
+      if (!key) throw new RecordingDownloadError("key-unavailable", "the station named no key for the recording");
+      return key;
+    };
+    const sink = opts.sink;
+    let streamed: RecordingDecoder | undefined;
     const transfer = receiveRecording(session, {
       path,
       accountId,
@@ -1085,18 +1120,18 @@ export class P2PCommandRouter {
       missingCode: station.missingCode,
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
+      ...(sink
+        ? {
+            onFrame: (frame: RecordingFrame, reply: Buffer | undefined) =>
+              (streamed ??= new RecordingDecoder(station, eccKey, keyframeKeyFrom(reply), sink)).push(frame),
+          }
+        : {}),
     });
-    const stationRecord = this.recordFor(parentSn);
-    const stationDid = stationRecord?.p2pDid ?? (stationRecord?.raw as { p2p_did?: string } | undefined)?.p2p_did ?? "";
     return {
       recording: transfer.frames.then(async (frames) => {
-        const keyframeKey = station.keyframeHead
-          ? recordingKeyframeKey(await transfer.reply, parentSn, stationDid)
-          : undefined;
-        if (station.keyframeHead && !keyframeKey) {
-          throw new RecordingDownloadError("key-unavailable", "the station named no key for the recording");
-        }
-        return decodeRecording(frames, station, eccKey, keyframeKey);
+        if (!sink) return decodeRecording(frames, station, eccKey, keyframeKeyFrom(await transfer.reply));
+        streamed ??= new RecordingDecoder(station, eccKey, keyframeKeyFrom(await transfer.reply), sink);
+        return streamed.finish();
       }),
       drained: transfer.drained,
     };
@@ -1554,7 +1589,7 @@ export class P2PCommandRouter {
     sn: string,
     param: number,
     data: Record<string, unknown>,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; match?: (payload: Record<string, unknown>) => boolean } = {},
   ): Promise<Record<string, unknown>> {
     const { session, channel } = await this.resolveSession(sn);
     const timeoutMs = opts.timeoutMs ?? 15000;
@@ -1565,9 +1600,10 @@ export class P2PCommandRouter {
       }, timeoutMs);
       const onData = (f: P2PFrame): void => {
         const j = f.json as { cmd?: number; payload?: unknown } | undefined;
-        if (j?.cmd === param && j.payload && typeof j.payload === "object") {
+        const payload = j?.cmd === param && j.payload && typeof j.payload === "object" ? j.payload : undefined;
+        if (payload && (opts.match?.(payload as Record<string, unknown>) ?? true)) {
           cleanup();
-          resolve(j.payload as Record<string, unknown>);
+          resolve(payload as Record<string, unknown>);
         }
       };
       const cleanup = (): void => {
